@@ -124,9 +124,12 @@ prosleđuješ.
 
 Serbian, like `MANNERS`, and that is not only his preference (2026-09-19: *"Just
 one thing speak serbian on the call not english"*). The stack is Serbian at both
-ends: the TTS is a Serbian piper voice, which mangles English text, and the ASR
-runs with a Serbian language hint, which transcribes English replies badly. The
-first guest call went out in English and fought both.
+ends: the TTS is a Serbian piper voice, which mangles English text. The ASR no
+longer forces Serbian (2026-11-20, `media/ears.py`): an English reply now comes
+through as English text rather than as a Serbian translation of it, so the agent
+can understand an English speaker -- but it still answers in Serbian, because
+that is the only language the voice can say. The first guest call went out in
+English and fought both.
 
 What still differs from `MANNERS`, and each difference is load-bearing:
 
@@ -252,7 +255,8 @@ class CallAgent:
             raise RuntimeError(self.failed)
         # Serbian for everybody: the guest manners are Serbian too, and a turn
         # prompt in a different language than the manners is how a model ends up
-        # answering a Serbian speaker in English.
+        # answering a Serbian speaker in English. `heard` itself may be English
+        # now (Ears decodes English as English); the reply stays Serbian for TTS.
         return self._run(
             f'{self.speaker} je upravo rekao, preko telefona: "{heard}"', TURN_TIMEOUT)
 

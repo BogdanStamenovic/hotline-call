@@ -664,9 +664,9 @@ class Service:
             # the whole greeting. There is no question to read out.
             greeting="" if inbound else str(speakable(
                 # Serbian, like the guest manners themselves. The TTS voice is a
-                # Serbian one and the ASR runs with a Serbian hint, so an English
-                # greeting is mispronounced on the way out and mis-heard on the
-                # way back.
+                # Serbian one, so an English greeting is mispronounced on the way
+                # out. (The ASR routes English replies to English decoding since
+                # 2026-11-20, so the way back is no longer the problem.)
                 f"{target.callee}, {target.reason}"
                 if target.address else f"{target.caller_id}: {target.reason}"
             )),
@@ -1214,7 +1214,7 @@ def build_voice() -> tuple[Any, Any, Any]:
             model=os.environ.get("HOTLINE_IOS_ASR_MODEL", "large-v3"),
             device=os.environ.get("HOTLINE_IOS_ASR_DEVICE", "cuda"),
             compute_type=os.environ.get("HOTLINE_IOS_ASR_COMPUTE", "int8_float16"),
-            language=os.environ.get("HOTLINE_IOS_ASR_LANGUAGE", "sr"),
+            language=os.environ.get("HOTLINE_IOS_ASR_LANGUAGE", "auto-en"),
         )
     except Exception as exc:  # noqa: BLE001 - same rule as above
         log.error("no transcriber for answered calls: %s", exc)

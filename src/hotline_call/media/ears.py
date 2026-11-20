@@ -31,6 +31,50 @@ roundtrip: `large-v3` cuda/int8_float16 **0.38 s** and word-perfect;
 `large-v3` cpu/int8 5.39 s for the same text; `small` cpu/int8 0.99 s but
 *"Zdravo o The Hotline, imam pitanju za tebe"* -- fast and wrong, which on a
 phone call is the worse failure.
+
+**Which language it decodes in.** It used to be `language="sr"` always, and
+that is wrong for English: told the speech is Serbian, large-v3 does not
+transcribe English, it *translates* it into Serbian. narative's bench
+(2026-11-19, FLEURS through the same G.711 roundtrip, raw rows in
+/mnt/narative/speech/results/asr/scores.csv) measured it: forced `sr` turned
+82-86 of 100 English clips into Serbian, 84 % WER, and the temperature fallback
+it triggers pushed RTF to 0.22-0.81.
+
+So the default is now `auto-en`: run Whisper's language ID on the phrase, and
+decode as English if, and only if, it says `en`. Anything else is decoded as
+`sr` exactly as before. Only English is routed, rather than trusting LID
+outright, because on the same bench LID was 100 % right on English but said
+exactly `sr` for only 49-58 % of Serbian clips (96-99 % within sr/hr/bs) --
+letting it pick hr or bs buys nothing and changes the spelling. Simulated from
+the same runs, Serbian lost nothing (WER 12.8/25.6/17.4 % on
+fleurs/jv/far-field against forced 13.0/25.4/17.45 %); the 2-4 % of noisy
+far-field Serbian that LID calls non-BCS is the residual risk: if that is
+`en`, the phrase is decoded as English.
+
+Re-measured here on 2026-11-20 (28 clips -- FLEURS en/sr, far-field en/sr at
+10 dB SNR, JV Serbian, non-speech -- through 16k -> 8k mu-law -> 16k, best of 3,
+large-v3 cuda/int8_float16):
+
+| set | WER forced `sr` | WER `auto-en` | ms/phrase forced -> auto-en |
+|---|---|---|---|
+| FLEURS English (6) | 82-97 % | 12.3 % | 1401 -> 735 |
+| far-field English (4) | 99 % | 8.0 % | 1008 -> 766 |
+| Serbian, 14 clips | -- | identical text | +26 to +58 ms |
+| non-speech (4) | empty | empty | +20 ms |
+
+English gets *faster*: forced `sr` on English falls into temperature fallback
+(one 7.9 s clip took 7.7 s to transcribe). Forced-`sr` English WER moved 82 -> 97 between two
+runs for the same reason. LID said `hr` for 6 of the 14 Serbian clips; all
+were still decoded as `sr`.
+
+**What it costs.** faster-whisper 1.2.1 does not hand the encoder output of
+`detect_language` to the decoder, even inside `transcribe(language=None)`, so
+every way of detecting through its public API encodes the phrase twice -- and
+the encoder is a fixed ~330 ms on a padded 30 s window however short the
+phrase. `_identify` therefore encodes once and the decoder reuses it; see there
+for how, and for what happens when it cannot. `HOTLINE_IOS_ASR_LANGUAGE=sr`
+restores the old behaviour exactly (no LID at all); any plain code forces that
+language.
 """
 
 from __future__ import annotations
@@ -58,6 +102,11 @@ HALLUCINATIONS = {
     "hvala vam", "hvala na gledanju", "hvala", "titlovi", "prevod",
     "prodavanje", "продавање", "хвала вам", "titlovi hrt", "podnapisi",
     "amara.org", "subscribe", "thanks for watching", "thank you",
+    # English silence, now that English is decoded as English. "you" alone is
+    # the classic one: Whisper's single most common invention on a quiet tail.
+    "you", "thank you for watching", "thank you so much for watching",
+    "thanks for watching and see you next time", "please subscribe",
+    "like and subscribe", "subtitles by the amara.org community",
 }
 """Phrases Whisper produces out of near-silence, not out of him. Written without
 trailing punctuation; `_is_invented` strips it before comparing."""
@@ -83,6 +132,24 @@ def preload_cuda(pattern: str = "") -> int:
             except OSError:
                 continue
     return loaded
+
+
+AUTO_FALLBACK = "sr"
+"""What `auto-*` decodes in when LID names a language it was not told to keep."""
+
+
+def routing(setting: str) -> tuple[frozenset[str], str]:
+    """`HOTLINE_IOS_ASR_LANGUAGE` as (languages LID may pick, the default).
+
+    `auto-en` -> ({"en"}, "sr"): detect, keep English, everything else Serbian.
+    `auto-en,de` keeps both. A plain code such as `sr` forces it and skips LID,
+    which is the old behaviour. Empty means the default, `auto-en`.
+    """
+    setting = (setting or "auto-en").strip().lower()
+    if setting.startswith("auto"):
+        keep = setting[len("auto"):].lstrip("-")
+        return frozenset(x.strip() for x in keep.split(",") if x.strip()), AUTO_FALLBACK
+    return frozenset(), setting
 
 
 def _is_invented(text: str) -> bool:
@@ -127,13 +194,18 @@ class Ears:
         model: str = "large-v3",
         device: str = "cuda",
         compute_type: str = "int8_float16",
-        language: str = "sr",
+        language: str = "auto-en",
     ) -> None:
         self.model_name = model
         self.device = device
         self.compute_type = compute_type
         self.language = language
+        self.detect, self.fallback = routing(language)
+        self.last_language = ""
+        """What the last phrase was decoded as, for logs and for callers."""
         self._model: Any = None
+        self._parked: tuple[Any, Any] | None = None
+        self._encode_raw: Any = None
         # What was asked for. A CPU fallback changes the three fields above for
         # that one load only: it used to stick, so one moment of a full GPU left
         # every later call on `small` until the daemon restarted.
@@ -167,6 +239,7 @@ class Ears:
             self.device, self.compute_type = "cpu", "int8"
             self.model_name = os.environ.get("HOTLINE_IOS_ASR_CPU_MODEL", "small")
             self._model = WhisperModel(self.model_name, device="cpu", compute_type="int8")
+        self._install_reuse()
         log.info("%r ready in %.1fs", self, time.monotonic() - began)
 
     def unload(self) -> bool:
@@ -185,24 +258,108 @@ class Ears:
         """
         if self._model is None:
             return False
-        self._model = None
+        self._model = self._encode_raw = self._parked = None
         gc.collect()
         _trim()
         log.info("%r unloaded", self)
         return True
+
+    def pick_language(self, audio: np.ndarray) -> str:
+        """The language to decode this phrase in: a kept LID answer, else the default.
+
+        Any failure here -- an LID error, a faster-whisper whose internals
+        moved -- is the default, never a lost phrase. No speech after VAD is
+        also the default, without an encoder pass: `transcribe` will return
+        nothing for it anyway, and an LID on silence cost 330 ms per phrase."""
+        if not self.detect:
+            return self.fallback
+        began = time.monotonic()
+        try:
+            found, prob = self._identify(audio)
+        except Exception as exc:  # noqa: BLE001 - LID is a refinement, not a gate
+            log.info("language ID failed (%s); decoding as %s", exc, self.fallback)
+            return self.fallback
+        if found is None:
+            return self.fallback
+        chosen = found if found in self.detect else self.fallback
+        log.info("language ID: %s p=%.2f -> decoding as %s (%.0f ms)",
+                 found, prob, chosen, (time.monotonic() - began) * 1000)
+        return chosen
+
+    def _identify(self, audio: np.ndarray) -> tuple[str | None, float]:
+        """Whisper's LID on exactly the window the decoder will encode first.
+
+        **Why this reaches into faster-whisper rather than calling
+        `detect_language`.** On a phone phrase the encoder is the whole cost --
+        it always runs on a padded 30 s window, so it is ~330 ms on this GPU
+        whether the phrase is 2 s or 10 s -- and `detect_language` and
+        `transcribe` each run it. Measured 2026-11-20: +350 ms on every
+        Serbian phrase. So this builds the same segment `generate_segments`
+        builds at seek 0 (the same VAD, the same features, `content_frames =
+        frames - 1`, `pad_or_trim`), encodes it once, and parks the result for
+        the `encode` hook installed in `load` to hand to the decoder.
+
+        Mirrors faster-whisper 1.2.1. If a later version slices differently the
+        hook sees a different array, misses, and the decoder encodes again: the
+        old cost, the same text. The misses are logged."""
+        from faster_whisper.audio import pad_or_trim
+        from faster_whisper.vad import VadOptions, collect_chunks, get_speech_timestamps
+
+        model = self._model
+        chunks = get_speech_timestamps(audio, VadOptions())
+        if not chunks:
+            return None, 0.0
+        pieces, _meta = collect_chunks(audio, chunks)
+        features = model.feature_extractor(np.concatenate(pieces, axis=0))
+        content = features.shape[-1] - 1
+        segment = pad_or_trim(
+            features[:, : min(model.feature_extractor.nb_max_frames, content)])
+        encoded = self._encode_raw(segment)
+        token, prob = model.model.detect_language(encoded)[0][0]
+        self._parked = (segment, encoded)
+        return token[2:-2], float(prob)
+
+    def _install_reuse(self) -> None:
+        """Give the model an `encode` that hands back the LID's encoder output.
+
+        An instance attribute shadowing the method, so faster-whisper's own
+        `self.encode(segment)` in `generate_segments` finds it. One slot,
+        consumed on first look, and only an identical array is a hit -- a stale
+        or concurrent phrase can cost an extra pass, never the wrong audio."""
+        if not self.detect or not hasattr(self._model, "encode"):
+            return
+        self._encode_raw = self._model.encode
+
+        def encode(features: np.ndarray) -> Any:
+            parked, self._parked = self._parked, None
+            if parked is not None:
+                segment, encoded = parked
+                if segment.shape == features.shape and np.array_equal(segment, features):
+                    return encoded
+                log.info("LID encoder output not reused (shape %s vs %s); encoding again",
+                         segment.shape, features.shape)
+            return self._encode_raw(features)
+
+        self._model.encode = encode
 
     def transcribe(self, audio: np.ndarray) -> str:
         """What he said, or an empty string. Never a guess at silence."""
         if audio is None or audio.size < MIN_SAMPLES:
             return ""
         self.load()
-        segments, _info = self._model.transcribe(
-            audio,
-            language=self.language,
-            beam_size=1,          # a spoken turn is not worth a beam search
-            vad_filter=True,
-            condition_on_previous_text=False,
-        )
+        language = self.pick_language(audio)
+        self.last_language = language
+        try:
+            segments, _info = self._model.transcribe(
+                audio,
+                language=language,
+                beam_size=1,          # a spoken turn is not worth a beam search
+                vad_filter=True,
+                condition_on_previous_text=False,
+            )
+            segments = list(segments)     # the generator is where the encoding happens
+        finally:
+            self._parked = None
         kept = []
         for segment in segments:
             text = segment.text.strip()

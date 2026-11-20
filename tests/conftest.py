@@ -69,3 +69,18 @@ def no_real_tmux(monkeypatch):
     monkeypatch.setattr(tmuxen, "_detached_tmux", forbidden)
     monkeypatch.setattr(tmuxen, "sessions", lambda: set())
     monkeypatch.setattr(tmuxen, "exists", lambda name: False)
+
+
+@pytest.fixture(autouse=True)
+def no_real_gpu_share(monkeypatch):
+    """Nothing in this suite may take a call lease from the live gpu-share.
+
+    The daemon's warm-up begins a lease at the default 127.0.0.1:11434, which is
+    the real broker, and a call lease evicts whatever LLM is on the card -- even
+    one in the middle of a request. Measured 2026-11-20 02:09: one full run of
+    this suite opened eight leases in a second and killed an in-flight
+    qwen3-4b completion with "live call needs the room". Port 9 refuses, which
+    `GpuLease` already treats as "no broker". Tests that want a broker pass
+    their own URL.
+    """
+    monkeypatch.setenv("HOTLINE_CALL_GPU_SHARE_URL", "http://127.0.0.1:9")

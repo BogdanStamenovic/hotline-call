@@ -89,6 +89,10 @@ MAX_CHUNK_CHARS = 240
 FAREWELLS = (
     "prekini", "prekidam", "dovidjenja", "doviđenja", "cujemo se", "čujemo se",
     "prijatno", "zdravo i prijatno", "to je to", "hvala i prijatno",
+    # English, since Ears stopped translating English speech into Serbian
+    # (2026-11-20). Before that "goodbye" arrived as "doviđenja" and matched
+    # above; now it arrives as itself. Bare "bye" is left out like "ćao".
+    "goodbye", "good bye",
 )
 """**"ćao" is deliberately not here.** In Serbian it is a greeting at least as
 often as a farewell, and it hung up on him mid-hello once already."""
