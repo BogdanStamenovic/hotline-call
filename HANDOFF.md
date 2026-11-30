@@ -19,8 +19,8 @@ potrebno." Seeded by hotline-80.
 
 ## Measured
 
-- Suite before the change: 480 passed, 0 failed (4 min 14 s). After: see the
-  commit's report to hotline-80.
+- Suite before the change: 480 passed, 0 failed (4 min 14 s). After: 493
+  passed, 0 failed (4 min 16 s).
 - Live registry, read-only, 2026-11-30 12:31: 45 registered, 10 live, 34 asleep
   (8 active in the last day, 29 in the last week). `roster()`+`find()` 0.57 s
   wall including imports.
@@ -32,6 +32,22 @@ potrebno." Seeded by hotline-80.
   agent with a tiny context: a screen, not a latency figure for real agents.
   The fixture was then marked complete in the registry (no channel existed)
   and its directory removed.
+
+## Deployed
+
+`ownbox update hotline-call --yes` at 13:19 CET; the tool dir is at `994e67d`,
+hotline-calld active, /health ok, no degradations, inbound re-registered. The
+installed roster lists 12 asleep agents plus "22 more".
+
+The deploy waited 45 min on `/health` `active_calls=1`, which turned out
+**not to be a live call**. `voice_legs=0`, `inbound.inCall=False`, and the
+journal shows every call since 12:17 ending in a BYE (the last at 12:26:11).
+`open_calls()` counts conversations whose events are not `closed`, and an
+answered outbound call (12:19, ended by the far end's BYE at 12:20:21) seems
+to leave its conversation open. If so, `active_calls` is not usable as an "is
+anyone on the phone" check after an answered outbound call. Not fixed here
+(different concern, not asked for); the real signal is `voice_legs` plus
+`inbound.inCall`.
 
 ## Not exercised
 
