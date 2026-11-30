@@ -429,3 +429,177 @@ def test_the_connected_agent_is_told_how_he_leaves():
     b, hot = bridge()
     b.connect("tells")
     assert "odveži me" in hot.log[-1][2]
+
+
+# -- asleep agents (his request 2026-11-30: wake sleeping or dead agents) -------
+
+
+class SleepyHotline(FakeHotline):
+    """FakeHotline plus registered agents whose sessions are not live."""
+
+    def __init__(self, asleep=("anvil-f8", "stizem-d4"), wake_delay=0.0, wake_fails=None,
+                 **kw):
+        super().__init__(**kw)
+        now = time.time()
+        self.asleep = [Agent(name=n, session=None, task=f"task of {n}", asleep=True,
+                             record=SimpleNamespace(name=n), last_active=now - 3600 * (i + 1),
+                             denied=("that is the operator; it is never interrupted by a call"
+                                     if n == "hotline-80" else ""))
+                       for i, n in enumerate(asleep)]
+        self.wake_delay, self.wake_fails = wake_delay, wake_fails
+
+    def sleepers(self):
+        return list(self.asleep)
+
+    def wake(self, agent):
+        self.log.append(("wake", agent.name))
+        time.sleep(self.wake_delay)
+        if self.wake_fails:
+            raise RuntimeError(self.wake_fails)
+        self.asleep = [a for a in self.asleep if a.name != agent.name]
+        woken = Agent(name=agent.name, session=SimpleNamespace(name=agent.name),
+                      task=agent.task, pane=f"{agent.name}:0", denied=agent.denied)
+        self.list.append(woken)
+        return woken
+
+
+def test_an_asleep_agent_is_woken_then_connected_without_an_escape():
+    b, hot = bridge(hotline=SleepyHotline())
+    first = b.connect("anvil f8", "spoji me sa anvil")
+    assert first == "Tu sam, radio sam na primovima."
+    assert [e[0] for e in hot.log] == ["wake", "ask"]
+    text = hot.log[1][2]
+    assert "THIS IS A LIVE CALL WITH BOGDAN" in text and "asleep" in text
+    assert "interrupted (one Escape)" not in text
+    assert b.connected and b.agent.name == "anvil-f8" and not b.agent.asleep
+    assert not b.was_busy
+    b.release()
+    assert "nothing to resume" in hot.log[-1][2]
+
+
+def test_a_failed_wake_is_said_out_loud_and_nothing_is_connected():
+    b, hot = bridge(hotline=SleepyHotline(wake_fails="transcript gone"))
+    out = b.tools()["connect_agent"][1](name="anvil-f8")
+    assert out.startswith("NOT CONNECTED") and "could not wake anvil-f8" in out
+    assert "transcript gone" in out
+    assert not b.connected and [e[0] for e in hot.log] == ["wake"]
+
+
+def test_a_name_that_fits_a_live_and_an_asleep_agent_is_asked_about():
+    # tells-09 is live, tells-02 asleep: never resolved by preferring the live one.
+    b, hot = bridge(hotline=SleepyHotline(asleep=("tells-02",)))
+    with pytest.raises(BridgeError, match="several") as err:
+        b.connect("tells")
+    assert "tells-02 (asleep)" in str(err.value) and "tells-09" in str(err.value)
+    assert hot.log == []
+
+
+def test_an_exact_name_still_picks_one_among_live_and_asleep():
+    b, _ = bridge(hotline=SleepyHotline(asleep=("tells-02",)))
+    assert b.find("tells 02").asleep
+    assert not b.find("tells-09").asleep
+
+
+def test_an_asleep_operator_is_never_woken_for_a_connect():
+    hot = SleepyHotline(names=("tells-09",), asleep=("hotline-80",))
+    b, _ = bridge(hotline=hot)
+    with pytest.raises(BridgeError, match="cannot be connected"):
+        b.connect("hotline 80")
+    assert hot.log == []
+
+
+def test_the_deny_list_covers_asleep_agents(monkeypatch):
+    monkeypatch.setenv("HOTLINE_IOS_BRIDGE_DENY", "hotline-80,anvil-f8")
+    real = agentbridge.Hotline()
+    assert real._denied("anvil-f8") and real._denied("x", privileged=True)
+    assert not real._denied("stizem-d4")
+
+
+def test_messaging_an_asleep_agent_wakes_it_then_queues_the_message():
+    b, hot = bridge(hotline=SleepyHotline())
+    out = b.tools()["message_agent"][1](name="stizem-d4", text="Pogledaj build.")
+    assert out.startswith("SENT to stizem-d4")
+    assert [e[0] for e in hot.log] == ["wake", "tell"]
+    assert "interrupt" not in [e[0] for e in hot.log]
+
+
+def test_the_roster_marks_asleep_agents_and_caps_them(monkeypatch):
+    monkeypatch.setattr(agentbridge, "ROSTER_ASLEEP", 2)
+    b, _ = bridge(hotline=SleepyHotline(asleep=("a-1", "a-2", "a-3", "a-4")))
+    roster = b.roster()
+    assert roster.index("tells-09") < roster.index("ASLEEP")
+    assert "a-1: task of a-1 [ASLEEP, last active 1 h ago]" in roster
+    assert "a-2" in roster and "a-3" not in roster and "a-4" not in roster
+    assert "2 more asleep agents" in roster
+
+
+def test_a_broken_sleeper_list_costs_only_the_asleep_agents():
+    hot = SleepyHotline()
+    hot.sleepers = lambda: (_ for _ in ()).throw(OSError("registry unreadable"))
+    b, _ = bridge(hotline=hot)
+    assert "tells-09" in b.roster() and "ASLEEP" not in b.roster()
+    assert b.find("tells").name == "tells-09"
+
+
+def test_the_line_is_kept_alive_while_an_agent_is_woken():
+    # Haiku's tool call blocks its stream; the bridge speaks over the silence.
+    b, _ = bridge(hotline=SleepyHotline(wake_delay=0.35), keepalive_seconds=0.1)
+
+    class Haiku:
+        def reply_stream(self, text, lookups=True):
+            yield "Budim ga, sekund. "
+            yield None
+            out = b.tools()["connect_agent"][1](name="anvil-f8")
+            yield "Povezan. " if out.startswith("CONNECTED") else out
+
+    pieces = list(b.stream_for(Haiku())("spoji me sa anvil"))
+    text = "".join(p for p in pieces if p)
+    assert text.startswith("Budim ga, sekund. ") and text.endswith("Povezan. ")
+    assert "Još se budi." in text or "Budim ga, samo trenutak." in text
+    assert b.connected and not b.holding
+
+
+def test_no_holding_phrase_when_the_bridge_is_not_waiting():
+    b, _ = bridge(keepalive_seconds=0.05)
+
+    class Haiku:
+        def reply_stream(self, text, lookups=True):
+            yield "Proveravam. "
+            time.sleep(0.2)  # an ordinary lookup: Haiku's own business
+            yield "Gotovo."
+
+    assert list(b.stream_for(Haiku())("koliko je sati")) == ["Proveravam. ", "Gotovo."]
+
+
+def test_a_stream_the_call_stops_reading_is_closed_on_its_thread():
+    b, _ = bridge()
+    closed = []
+
+    class Haiku:
+        def reply_stream(self, text, lookups=True):
+            try:
+                for i in range(1000):
+                    yield f"{i} "
+                    time.sleep(0.001)
+            finally:
+                closed.append(True)
+
+    stream = b.stream_for(Haiku())("pričaj")
+    assert next(stream) == "0 "
+    stream.close()
+    deadline = time.time() + 2
+    while not closed and time.time() < deadline:
+        time.sleep(0.01)
+    assert closed
+
+
+def test_errors_inside_haikus_stream_still_reach_the_call():
+    b, _ = bridge()
+
+    class Haiku:
+        def reply_stream(self, text, lookups=True):
+            raise haikuagent.HaikuUnavailable("no key")
+            yield  # pragma: no cover
+
+    with pytest.raises(haikuagent.HaikuUnavailable):
+        list(b.stream_for(Haiku())("zdravo"))

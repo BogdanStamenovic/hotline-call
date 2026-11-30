@@ -37,9 +37,9 @@ Haiku tool, because that is where names have to be understood.
   role) and the agents in `HOTLINE_IOS_BRIDGE_DENY` (default: just
   `hotline-80`). Until 2026-11-04 the default also held `manager-6`, back when
   that name was the agent deploying this code; the name was later reused for a
-  plain manager and he asked to be put through to it. Never a session that is
-  not live right now; a name not in the live list is answered out loud, never
-  guessed at.
+  plain manager and he asked to be put through to it. A name that is neither
+  live nor a registered asleep agent is answered out loud, never guessed at;
+  an asleep one is woken first (see "Asleep agents" below).
 - MESSAGING (`message_agent`) is queued, never an interrupt, so it reaches every
   live agent, the operator and the deny list included. The roster says so in
   as many words: on 2026-11-04 a roster line reading "NOT CONNECTABLE" made
@@ -57,6 +57,21 @@ Haiku tool, because that is where names have to be understood.
 - Speculation (answering at his first pause) is off while an agent is
   connected and for any turn that mentions connecting: a speculative turn that
   is then dropped would still have reached the agent, and there is no unsend.
+
+**Asleep agents.** His request, 2026-11-30, by voice: the bridge should be able
+to wake sleeping or dead agents when needed. A registered agent whose session
+is gone (put down by hotline's 30-min idle reaper, or ended) is listed by
+`Hotline.sleepers`, marked asleep in the roster, and found by `find` exactly
+like a live one. Connecting or messaging it first wakes it through
+`hotline.sleep.wake`, the same path `hotline --to` takes: a same-session
+`claude --resume`, or a fresh session seeded from its handoff when the resume
+is impossible. The deny list and the operator rule apply to it unchanged, and
+it is searched together with the live agents, so a name that fits a live agent
+and an asleep one is ambiguous and asked about, never resolved by preferring
+the live one. A wake takes seconds to a minute and runs inside Haiku's tool
+call, where nothing reaches the voice stream; `stream_for` therefore speaks a
+holding phrase every `KEEPALIVE_SECONDS` while the bridge is waking or
+connecting (`holding`), so cvoiced's 60 s idle timeout never fires.
 """
 
 from __future__ import annotations
@@ -64,6 +79,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import queue
 import re
 import threading
 import time
@@ -98,6 +114,18 @@ a new message lands as a new turn rather than in the queue that Escape just
 cleared (same pacing as `daemon.COMPACT_SETTLE`)."""
 
 KEEPALIVES = ("Još radi, samo trenutak.", "I dalje gleda.", "Još malo.")
+
+WAKE_SECONDS = 120.0
+"""How long a wake may take: `hotline.sleep.wake`'s own default. The line is
+kept alive meanwhile (`AgentBridge.holding`)."""
+
+ROSTER_ASLEEP = 12
+"""Asleep agents listed in the roster, most recently active first. On
+2026-11-30 the registry held 34 registered agents that were not live (8 active
+in the last day, 29 in the last week); listing all of them would bury the live
+ones in Haiku's prompt. The rest are still found by `find`, by name."""
+
+HOLDING = ("Budim ga, samo trenutak.", "Još se budi.", "Još malo, dolazi.")
 
 CONNECT_WORDS = re.compile(
     r"\b(spoj\w*|povež\w*|povez\w*|poveż\w*|dodaj\w*|ubaci\w*|prebaci\w*|add|connect|"
@@ -192,6 +220,9 @@ class Agent:
     task: str = ""
     pane: str = ""      # tmux target, "" when it runs headless
     denied: str = ""    # why it may not be connected, "" when it may
+    asleep: bool = False  # registered, session not live: wake before use
+    record: Any = None  # hotline.agents.Agent, what `Hotline.wake` needs
+    last_active: float = 0.0  # epoch seconds of its last transcript write
 
 
 class Hotline:
@@ -217,17 +248,58 @@ class Hotline:
         for session in discover():
             record = by_session.get(session.session_id)
             name = record.name if record is not None else session.name
-            denied = ""
-            if name.lower() in self.deny or session.name.lower() in self.deny:
-                denied = "that agent is off limits to the call bridge"
-            elif record is not None and getattr(record, "privileged", False):
-                denied = "that is the operator; it is never interrupted by a call"
-            elif not session.tmux:
+            denied = self._denied(name, session.name, privileged=record is not None
+                                  and getattr(record, "privileged", False))
+            if not denied and not session.tmux:
                 denied = "it runs without a tmux pane, so its turn cannot be interrupted"
             out.append(Agent(name=name, session=session,
                              task=(record.task if record is not None else "")[:140],
                              pane=session.tmux or "", denied=denied))
         return out
+
+    def _denied(self, *names: str, privileged: bool = False) -> str:
+        if any(n.lower() in self.deny for n in names if n):
+            return "that agent is off limits to the call bridge"
+        if privileged:
+            return "that is the operator; it is never interrupted by a call"
+        return ""
+
+    def sleepers(self) -> list[Agent]:
+        """Registered agents whose session is not live and that did not finish:
+        the ones `hotline.sleep.wake` can bring back. Most recently active first.
+
+        "Not finished" is `hotline.sleep.sleeping`'s own test, so the call
+        wakes exactly what a message from `hotline --to` would wake."""
+        from hotline.agents import Registry
+        from hotline.ccsocks import discover
+        from hotline.sleep import sleeping
+
+        try:
+            from hotline.sleep import _newest_write as newest
+        except ImportError:  # private in hotline; recency degrades to declared_at
+            newest = None
+        live = {s.session_id for s in discover()}
+        out = []
+        for record in Registry().agents.values():
+            if not sleeping(record, live):
+                continue
+            stamp = (newest(record.session_id) if newest else None) or record.declared_at
+            out.append(Agent(name=record.name, session=None,
+                             task=(record.task or "")[:140], asleep=True, record=record,
+                             last_active=float(stamp or 0.0),
+                             denied=self._denied(record.name,
+                                                 privileged=getattr(record, "privileged", False))))
+        out.sort(key=lambda a: a.last_active, reverse=True)
+        return out
+
+    def wake(self, agent: Agent, timeout: float = WAKE_SECONDS) -> Agent:
+        """Bring an asleep agent back; the same Agent, now live."""
+        from dataclasses import replace
+
+        from hotline.sleep import wake
+
+        session = asyncio.run(wake(agent.record, timeout=timeout))
+        return replace(agent, session=session, pane=session.tmux or "", asleep=False)
 
     def busy(self, agent: Agent) -> bool:
         from hotline.router import mid_turn
@@ -402,6 +474,7 @@ class AgentBridge:
     settle_seconds: float = SETTLE_SECONDS
     agent: Agent | None = None
     was_busy: bool = False
+    holding: str = ""  # what the line is waiting on ("waking X"), "" when nothing
     turns: list[Turn] = field(default_factory=list)
     events: list[tuple[float, str, str]] = field(default_factory=list)
 
@@ -421,8 +494,21 @@ class AgentBridge:
 
     # -- names ----------------------------------------------------------
 
+    def _sleepers(self) -> list[Agent]:
+        """Asleep agents, or none when hotline cannot say: a broken registry read
+        must not cost him the live agents."""
+        lister = getattr(self.hotline, "sleepers", None)
+        if lister is None:
+            return []
+        try:
+            return list(lister())
+        except Exception:  # noqa: BLE001 - live agents still work
+            log.exception("could not list asleep agents")
+            return []
+
     def roster(self) -> str:
-        """The live agents, one line each, for Haiku to pick a name from."""
+        """The live agents, one line each, then the most recently active asleep
+        ones, for Haiku to pick a name from."""
         try:
             agents = self.hotline.agents()
         except Exception as exc:  # noqa: BLE001 - said out loud, not raised
@@ -432,6 +518,18 @@ class AgentBridge:
                  + (f" [MESSAGE ONLY - message_agent works, connect_agent does not: {a.denied}]"
                     if a.denied else "")
                  for a in agents]
+        asleep = self._sleepers()
+        if asleep:
+            lines.append("ASLEEP (not running now; connect_agent and message_agent wake "
+                         "them first, which takes up to a minute):")
+            now = time.time()
+            for a in asleep[:ROSTER_ASLEEP]:
+                lines.append(f"{a.name}: {a.task or '(no task declared)'} [ASLEEP, last active "
+                             f"{_ago(now - a.last_active)}"
+                             + (f"; MESSAGE ONLY: {a.denied}" if a.denied else "") + "]")
+            if len(asleep) > ROSTER_ASLEEP:
+                lines.append(f"(and {len(asleep) - ROSTER_ASLEEP} more asleep agents, "
+                             "reachable by their exact name)")
         return "\n".join(lines) or "no live agents"
 
     def find(self, spoken: str, *, allow_denied: bool = False) -> Agent:
@@ -443,10 +541,13 @@ class AgentBridge:
         want = " ".join(spoken.lower().strip(" .,!?\"'«»").split())
         if not want:
             raise BridgeError("nije rečeno koji agent")
-        agents = self.hotline.agents()
+        live = self.hotline.agents()
+        known = {a.name.lower() for a in live}
+        # Live and asleep are one pool: a name that fits both is ambiguous.
+        agents = live + [a for a in self._sleepers() if a.name.lower() not in known]
         forms = {want, want.replace(" ", "-"), want.replace(" ", "")}
         hits = [a for a in agents if a.name.lower() in forms
-                or getattr(a.session, "name", "").lower() in forms]
+                or (getattr(a.session, "name", "") or "").lower() in forms]
         if not hits:
             for test in (lambda n: n.startswith(want.replace(" ", "-")),
                          lambda n: want.replace(" ", "-") in n,
@@ -455,11 +556,12 @@ class AgentBridge:
                 if hits:
                     break
         if not hits:
-            live = ", ".join(a.name for a in agents if not a.denied) or "nijedan"
-            raise BridgeError(f"no live agent is called {spoken!r}. Live: {live}")
+            names = ", ".join(a.name for a in live if not a.denied) or "nijedan"
+            raise BridgeError(f"no agent, live or asleep, is called {spoken!r}. Live: {names}")
         if len(hits) > 1:
             raise BridgeError(f"{spoken!r} matches several agents: "
-                              + ", ".join(a.name for a in hits) + ". Ask him which one.")
+                              + ", ".join(a.name + (" (asleep)" if a.asleep else "")
+                                          for a in hits) + ". Ask him which one.")
         hit = hits[0]
         if hit.denied and not allow_denied:
             raise BridgeError(f"{hit.name} cannot be connected: {hit.denied}")
@@ -479,12 +581,18 @@ class AgentBridge:
                     return f"{agent.name} is already on the call."
                 self.release("he asked for a different agent")
             began = time.monotonic()
-            busy = False
-            try:
-                busy = self.hotline.busy(agent)
-            except Exception:  # noqa: BLE001
-                log.exception("could not tell whether %s is mid-turn; interrupting anyway", agent.name)
-                busy = True
+            woke = agent.asleep
+            if woke:
+                # Just woken means idle: no Escape, nothing to resume afterwards.
+                agent = self._wake(agent)
+                busy = False
+            else:
+                try:
+                    busy = self.hotline.busy(agent)
+                except Exception:  # noqa: BLE001
+                    log.exception("could not tell whether %s is mid-turn; interrupting anyway",
+                                  agent.name)
+                    busy = True
             if busy:
                 try:
                     self.hotline.interrupt(agent)
@@ -498,9 +606,13 @@ class AgentBridge:
                    "Escape produces. It was the bridge making room for this call, not "
                    "Bogdan rejecting your work, and it lapses when the call ends. "
                    if busy else "")
+            if woke:
+                why = ("You were asleep (hotline's idle reaper had stopped your "
+                       "session) and the phone bridge just woke you for this call. ")
             text = OPENING.format(why=why, asked=asked or f"spoji me sa {spoken}")
             self.agent, self.was_busy = agent, busy
-            self._event("connect", f"{agent.name} busy={busy}")
+            self._event("connect", f"{agent.name} busy={busy} woke={woke}")
+            self.holding = f"connecting {agent.name}"
             try:
                 first = self.hotline.ask(agent, text, origin(_label()), self.connect_seconds)
             except Exception as exc:  # noqa: BLE001
@@ -509,10 +621,28 @@ class AgentBridge:
                 self._event("connect-slow", f"{type(exc).__name__}: {exc}")
                 return (f"{agent.name} is on the line but has not answered yet "
                         f"({type(exc).__name__}).")
+            finally:
+                self.holding = ""
             self._event("connected", f"{time.monotonic() - began:.2f}s: {first[:200]}")
             self.turns.append(Turn(said="(connect)", reply=first,
                                    seconds=round(time.monotonic() - began, 3)))
             return first
+
+    def _wake(self, agent: Agent) -> Agent:
+        """`agent`, woken; BridgeError with the reason when it cannot be."""
+        self.holding = f"waking {agent.name}"
+        self._event("wake", agent.name)
+        began = time.monotonic()
+        try:
+            woken = self.hotline.wake(agent)
+        except Exception as exc:  # noqa: BLE001 - said out loud
+            log.exception("could not wake %s", agent.name)
+            self._event("wake-failed", f"{agent.name}: {type(exc).__name__}: {exc}")
+            raise BridgeError(f"could not wake {agent.name}: {exc}") from exc
+        finally:
+            self.holding = ""
+        self._event("woke", f"{agent.name} in {time.monotonic() - began:.1f}s")
+        return woken
 
     def release(self, why: str = "he hung up") -> None:
         """Tell the agent the call is over and to go back to work. Never leaves
@@ -611,11 +741,61 @@ class AgentBridge:
                     f"{said}\n[Sistem: agent {name} je isključen iz poziva i vraćen na "
                     "posao. Ti si ponovo glas poziva; potvrdi mu to kratko.]")
             if not self.connected:
-                return haiku.reply_stream(said)
+                return self.held(haiku.reply_stream(said))
             if self.mode == "relay":
                 return self.relay_stream(said, haiku)
             return self.direct_stream(said)
         return ask_stream
+
+    def held(self, stream: Iterator[str | None]) -> Iterator[str | None]:
+        """`stream`, plus a holding phrase every `keepalive_seconds` it is silent
+        while the bridge is waking or connecting an agent.
+
+        Haiku's tools run inside its stream, so a wake inside connect_agent
+        would otherwise leave the voice with nothing for up to a minute or two.
+        The stream is drained on a thread to make the silence observable; when
+        the call stops listening (barge-in, hang-up) it is closed there, so
+        Haiku's history keeps only what was said, as before."""
+        items: queue.Queue = queue.Queue()
+        stop = threading.Event()
+        end = object()
+
+        def drain() -> None:
+            try:
+                for item in stream:
+                    items.put(item)
+                    if stop.is_set():
+                        break
+            except Exception as exc:  # noqa: BLE001 - re-raised on the caller's thread
+                items.put(("raise", exc))
+            finally:
+                close = getattr(stream, "close", None)
+                if stop.is_set() and close is not None:
+                    try:
+                        close()
+                    except Exception:  # noqa: BLE001
+                        log.exception("closing Haiku's stream")
+                items.put(end)
+
+        threading.Thread(target=drain, daemon=True, name="bridge-held").start()
+        spoken = 0
+        try:
+            while True:
+                try:
+                    item = items.get(timeout=self.keepalive_seconds)
+                except queue.Empty:
+                    if self.holding:
+                        yield HOLDING[spoken % len(HOLDING)] + " "
+                        yield None
+                        spoken += 1
+                    continue
+                if item is end:
+                    return
+                if isinstance(item, tuple) and len(item) == 2 and item[0] == "raise":
+                    raise item[1]
+                yield item
+        finally:
+            stop.set()
 
     def may_speculate(self, text: str) -> bool:
         return not self.connected and not CONNECT_WORDS.search(text)
@@ -627,8 +807,10 @@ class AgentBridge:
         return {
             "list_agents": ({
                 "name": "list_agents",
-                "description": "The live hotline agents (Claude sessions) that could be "
-                               "connected to this call, one per line: name, task.",
+                "description": "The hotline agents (Claude sessions) that could be "
+                               "connected to this call, one per line: name, task. Live "
+                               "ones first, then recently active ASLEEP ones, which "
+                               "connect_agent and message_agent wake first.",
                 "input_schema": {"type": "object", "properties": {}},
             }, lambda: self.roster()),
             "connect_agent": ({
@@ -651,7 +833,7 @@ class AgentBridge:
             "message_agent": ({
                 "name": "message_agent",
                 "description": (
-                    "Leave a message for a live hotline agent WITHOUT interrupting it or "
+                    "Leave a message for a hotline agent (live or asleep) WITHOUT interrupting it or "
                     "putting it on the call, when Bogdan asks you to tell or pass "
                     "something on ('reci manageru 5 da...', 'javi X da...', 'pošalji "
                     "poruku X'). It reads it when its current turn ends. `name` is the "
@@ -675,6 +857,8 @@ class AgentBridge:
         on 2026-10-31 he tried to reach manager-6 on a call and could not."""
         try:
             agent = self.find(name, allow_denied=True)
+            if agent.asleep:
+                agent = self._wake(agent)
         except BridgeError as exc:
             return f"NOT SENT: {exc}"
         body = ("Poruka od Bogdana sa telefonskog poziva. Napisao ju je glas poziva "
@@ -712,7 +896,9 @@ class AgentBridge:
             "AGENTS: Bogdan can ask you to connect one of his hotline agents to this "
             "call ('spoji me sa manager pet', 'dodaj tells u poziv'). Say a few words "
             "first ('Samo sekund, povezujem.'), then call connect_agent with the exact "
-            "name; use list_agents if you are not sure which one he means. If he only "
+            "name; use list_agents if you are not sure which one he means. Agents "
+            "marked ASLEEP can be connected and messaged too: say 'Budim ga, sekund.' "
+            "first, because waking takes up to a minute. If he only "
             "wants something passed on ('reci X da...', 'javi X'), use message_agent "
             "instead: it does not interrupt the agent or put it on the call. "
             "message_agent reaches EVERY agent in the list below, including the "
@@ -722,7 +908,7 @@ class AgentBridge:
             "'prekini vezu' and then he is back with you; if he asks how to get "
             "out, tell him that. Never claim an agent said or did something that "
             "its own words do not say.\n"
-            f"Live agents when this call started:\n{self.roster()}")
+            f"Agents when this call started:\n{self.roster()}")
 
 
 def relay_note(said: str, reply: str) -> str:
@@ -735,6 +921,14 @@ def relay_note(said: str, reply: str) -> str:
             "Izgovori mu odgovor agenta, u prvom licu agenta, kratko i prirodno za "
             "telefon. Ne ponavljaj ime agenta, ne počinji sa 'agent kaže'. Ne dodaj "
             "ništa što agent nije rekao i ne odgovaraj umesto njega.")
+
+
+def _ago(seconds: float) -> str:
+    if seconds < 3600:
+        return f"{max(1, int(seconds // 60))} min ago"
+    if seconds < 2 * 86400:
+        return f"{int(seconds // 3600)} h ago"
+    return f"{int(seconds // 86400)} days ago"
 
 
 def _label() -> str:

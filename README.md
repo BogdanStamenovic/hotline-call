@@ -33,7 +33,7 @@ agent ──hotline-call──▶ hotline-calld :8792 ──SIP INVITE──▶ 
 | `media/` | RTP, SRTP, Opus and G.711, jitter buffer, Whisper ears, the cvoiced TTS client, recording |
 | `conversation.py` | one answered call: listen, transcribe, ask, speak, barge-in |
 | `callagent.py`, `haikuagent.py`, `calltools.py` | who talks: a Claude session, or Haiku 5.5 streamed into cvoiced, with read-only lookups |
-| `agentbridge.py` | "spoji me sa <agent>": puts a live hotline agent on his call |
+| `agentbridge.py` | "spoji me sa <agent>": puts a hotline agent on his call, waking it first if it is asleep |
 | `speculate.py` | guessing how a sentence ends while he is still saying it |
 | `daemon.py` | `hotline-calld`: the HTTP API, the model refcount, the GPU lease (`gpulease.py`) |
 | `calllog.py` | the call's own in-memory record, which `place()` waits on |
@@ -70,7 +70,7 @@ and 8791 are taken there); if the tailnet bind fails it exits so systemd retries
 
 `POST /api/v1/webcall` `{agent, asked}` → `{socket, conversation}` opens a call for a web page with a microphone, such as [room-studio](https://github.com/BogdanStamenovic/room-studio). The caller connects to the returned Unix socket within 15 s and exchanges s16le 16 kHz both ways; closing it ends the call. It is the same `VoiceCall.over(PcmPump)` a WhatsApp call uses, built like an inbound call because he started it.
 
-With `agent` set, that live agent is connected as the media starts, through the same `AgentBridge` as "spoji me sa <agent>", interrupting it if it is mid-turn. His first turn waits for the connection. If the agent cannot be connected, the error goes on the call's record and the Haiku voice keeps the call. The page and its microphone are the caller's job, not this daemon's. A browser call is capped at 2 hours rather than a phone call's 30 minutes, because it is a working session; his first two hit the shorter cap mid-design.
+With `agent` set, that agent is connected as the media starts (woken first if it is asleep), through the same `AgentBridge` as "spoji me sa <agent>", interrupting it if it is mid-turn. His first turn waits for the connection. If the agent cannot be connected, the error goes on the call's record and the Haiku voice keeps the call. The page and its microphone are the caller's job, not this daemon's. A browser call is capped at 2 hours rather than a phone call's 30 minutes, because it is a working session; his first two hit the shorter cap mid-design.
 
 ## WhatsApp
 
@@ -322,6 +322,19 @@ PYTHONPATH=src:$HOME/data/hotline/src .venv/bin/python -m pytest -q tests
 - **Inbound matching needs a phone number.** WhatsApp may identify a caller
   only by a LID; wa-call passes `caller_pn` when the offer has one. A call that
   carries neither is not answered.
+- **Waking an agent on a call is only as good as `hotline.sleep.wake`.** An
+  asleep agent (registered, not finished, session not live) is woken by the
+  same same-session resume, or handoff revive, that `hotline --to` uses. Measured once, on a throwaway idle
+  fixture (2026-11-30): resume to session descriptor 0.3 s, first words 2.8 s.
+  A real agent with a long context will take longer; the line says "budim
+  ga" every 9 s meanwhile. An agent revived from its handoff (resume
+  impossible) first processes its seed, so its first words on the call can
+  miss the 40 s connect window; it is then reported as "on the line but has
+  not answered yet". That path has not been run on a call.
+- **The roster lists 12 asleep agents, most recently active first.** The rest
+  are found by exact name only through `find`, and a partial name now matches
+  asleep agents too, so "w610 glasses" is asked about (7 matches) rather
+  than guessed.
 - **It depends on hotline's source tree being at `~/data/hotline/src`.** hotline
   is not packaged; this reads it over PYTHONPATH like hotline-iosd did.
 - **Whisper on CUDA borrows cvoice's cuBLAS/cuDNN wheels.** Without cvoice

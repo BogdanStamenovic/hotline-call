@@ -1,40 +1,63 @@
-# Handoff: Ears decodes English as English (hotline-call-5b, 2026-11-20)
+# Handoff: the call bridge wakes asleep agents (hotline-call-22, 2026-11-30)
 
-Asked by hotline-80 on Bogdan's go (Discord 1573141579865002168, "Change it im all for it").
-Commit `278c5fa`, pushed, installed with `ownbox update hotline-call --yes`;
-hotline-calld.service restarted 02:27:52 CET, active, /health ok, no degradations.
+Asked by Bogdan by voice on a live call (Whisper transcript, relayed by the
+call voice to hotline-80; no Discord receipt): "da se u Hotline call system
+doda mogućnost ... da može da probudi uspavane ili mrtve agente, ako je to
+potrebno." Seeded by hotline-80.
 
 ## What changed
 
 | File | Change |
 |---|---|
-| `src/hotline_call/media/ears.py` | `HOTLINE_IOS_ASR_LANGUAGE` default `auto-en`: LID per phrase, decode `en` if LID says en, else `sr`. `sr` (or any plain code) forces it, no LID: the old behaviour. `auto-en,de` keeps several. `Ears.last_language` records what each phrase was decoded as. English silence inventions added to `HALLUCINATIONS`. Docstring carries the numbers. |
-| same | LID encoder output is reused by the decoder (`_identify` + `_install_reuse`). Mirrors faster-whisper 1.2.1's seek-0 segment; on a mismatch it logs "LID encoder output not reused" and encodes again, which is slower, not wrong. |
-| `daemon.py` | default `auto-en`; greeting comment updated. |
-| `callagent.py` | guest-manners docstring and turn comment: the ASR no longer forces Serbian; replies stay Serbian because the TTS only speaks Serbian. |
-| `conversation.py` | "goodbye"/"good bye" are farewells (they used to arrive translated as "doviđenja"). |
-| `tests/test_ears_language.py` | routing, fallback, silence, encoder-reuse tests. |
-| `tests/conftest.py` | **The suite was taking real gpu-share call leases**: one full run at 02:09:04 opened 8 and evicted an in-flight qwen3-4b request. An autouse fixture now points `HOTLINE_CALL_GPU_SHARE_URL` at port 9 (refused). |
+| `src/hotline_call/agentbridge.py` | `Hotline.sleepers()`: registered agents that `hotline.sleep.sleeping` says are asleep (not finished, session not live), most recently active first (newest transcript write). `Hotline.wake()`: `hotline.sleep.wake`, the same resume/revive `hotline --to` uses. `Agent` gained `asleep`, `record`, `last_active`. |
+| same | `find` searches live + asleep as one pool: a name that fits both is ambiguous and asked about, never resolved by preferring the live one. Deny list and operator rule apply to asleep agents unchanged (`Hotline._denied`). |
+| same | `connect` wakes an asleep agent first (no Escape, `was_busy=False`, opening message says it was woken). `message_agent` wakes it, then queues. A failed wake is a `BridgeError` said out loud. |
+| same | `roster` lists live agents, then up to `ROSTER_ASLEEP=12` asleep ones marked `[ASLEEP, last active …]`, then "and N more … by exact name". A failing sleeper list costs only the sleepers. |
+| same | `held()`: while not connected, Haiku's stream is drained on a thread and, while `holding` is set (waking or connecting), "Budim ga, samo trenutak." is spoken every `KEEPALIVE_SECONDS`. Needed because Haiku's tools run inside its stream and a wake can exceed cvoiced's 60 s idle timeout. A stream the call stops reading is closed on its thread, so Haiku's barge-in history is unchanged. |
+| `tests/test_agentbridge.py` | 13 tests: `SleepyHotline` fake; wake+connect, failed wake, live/asleep ambiguity, exact names, asleep operator, deny list, message wake, roster cap, broken sleeper list, keepalive during a wake, no keepalive otherwise, close-on-stop, errors propagate. |
+| `README.md` | module table, browser-call note, two limitations. |
 
-## Measured (offline, G.711 mu-law roundtrip, large-v3 cuda/int8_float16, best of 3)
+## Measured
 
-| set | WER forced sr | WER auto-en | ms/phrase forced -> auto-en |
-|---|---|---|---|
-| FLEURS en (6) | 82-97 % | 12.3 % | 1401 -> 735 |
-| far-field en 10 dB (4) | 99 % | 8.0 % | 1008 -> 766 |
-| Serbian: FLEURS 6, far 4, JV 4 | identical text | identical text | +26 to +58 |
-| non-speech (4) | empty | empty | +20 |
+- Suite before the change: 480 passed, 0 failed (4 min 14 s). After: see the
+  commit's report to hotline-80.
+- Live registry, read-only, 2026-11-30 12:31: 45 registered, 10 live, 34 asleep
+  (8 active in the last day, 29 in the last week). `roster()`+`find()` 0.57 s
+  wall including imports.
+- Real wake, end to end through the real `Hotline` with the daemon's
+  interpreter: a throwaway fixture agent `bridgewake-87` (declared
+  `--no-channel`, tmux session killed so it was asleep). Wake to session
+  descriptor 0.3 s (hotlined journal shows our own `claude --resume` spawn),
+  first words 2.84 s, one turn 1.4 s, release delivered. One run, an idle
+  agent with a tiny context: a screen, not a latency figure for real agents.
+  The fixture was then marked complete in the registry (no channel existed)
+  and its directory removed.
 
-- Before the encoder reuse, auto-en cost +350 ms on every Serbian phrase and +330 ms on silence. With it: 0 reuse misses in 28 phrases, output identical to the two-pass run.
-- LID said `hr` for 6/14 Serbian clips; all still decoded as `sr`.
-- No gpu-share lease taken for the bench (one would have evicted others); it ran with 3-4 GB free.
-- Tests: 479 passed, 1 skipped.
-- Smoke test with the installed venv (Python 3.12, faster-whisper 1.2.1): en p=0.99 -> en, sr p=0.86 -> sr.
+## Not exercised
 
-## Not done / limitations
+- A real phone call through cvoiced: the keepalive during a wake is covered by
+  tests only. I did not ring him unasked.
+- The handoff-revive path (`_revive`, when resume is impossible) on a call.
+  Its seed turn runs first, so first words may miss the 40 s connect window
+  and be reported as "on the line but has not answered yet".
 
-- **No live phone call.** It is night for Bogdan. The first real call should check the journal for `language ID:` lines and for any `not reused` line.
-- Short (1-3 s) phone phrases were not benched separately; FLEURS clips are 4-12 s. LID on a two-word phrase is less reliable. A Serbian phrase LID calls `en` will be decoded as English. narative's far-field data puts that at 2-4 % of noisy Serbian clips.
-- The call agent still answers in Serbian to an English speaker (the voice is a Serbian piper/cvoice voice). Changing that is a separate decision.
-- The reuse hook depends on faster-whisper's internals. A faster-whisper upgrade should be re-checked by grepping the journal for `not reused`.
-- Bench script and raw rows: /tmp/claude-1000/-home-bodas-data-hotline-call/c15cc9c7-873f-4e4d-a8dc-a3ed31630543/scratchpad/{bench.py,bench.jsonl,bench2.jsonl}. That is scratch space and may be wiped.
+## Log (in order)
+
+1. Read `agentbridge.py` and hotline's `sleep.py`/`router.py`/`revive.py`.
+   `Router.deliver` already wakes by session id through `resolve_waking`, so
+   messaging worked once `find` returned a sleeper; it is still woken
+   explicitly so the wake is visible, testable and held.
+2. Baseline suite green (480).
+3. Counted the registry to size the roster cap.
+4. First design question: wake inside Haiku's tool call means silence on the
+   voice stream for the whole wake. Chose a holding wrapper around Haiku's
+   stream gated on `holding`, rather than a two-phase connect that would need
+   him to speak again before the agent comes on.
+5. Ambiguity: considered preferring live over asleep on partial names (keeps
+   "spoji me sa tells" working when an old tells-02 sleeps). Rejected: the
+   module's rule is never to resolve ambiguity by picking one, and the cost of
+   being wrong is interrupting the wrong live agent. The error marks which
+   candidates are asleep so Haiku's question is easy.
+6. Live check against the registry, then the fixture wake. The first
+   attempt with the dev venv failed (`hotline` is on calld's PYTHONPATH, not in
+   the venv); reran with the daemon's interpreter and PYTHONPATH.
