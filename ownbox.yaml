@@ -22,3 +22,9 @@ commands:
     linux: ./ownbox.sh status
   hotline-call-fallback:
     linux: ./ownbox.sh fallback
+
+dependencies:
+  - curl
+  - python
+  - uv
+  - {name: rg, optional: true}
