@@ -27,4 +27,6 @@ dependencies:
   - curl
   - python
   - uv
-  - {name: rg, optional: true}
+  - name: rg
+    optional: true
+    reason: faster file search for the call agent; falls back to a Python search
