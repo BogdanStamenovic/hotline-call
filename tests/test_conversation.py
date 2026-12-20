@@ -728,3 +728,69 @@ def test_a_side_effect_tool_in_a_fork_aborts_instead_of_answering_an_error():
     with pytest.raises(SpeculationAborted):
         twin._run_tool("message_agent", {"name": "hotline-80", "text": "x"})
     assert agent._run_tool("message_agent", {"name": "hotline-80", "text": "x"}) == ("SENT", False)
+
+
+def test_a_speculation_that_fails_before_speaking_is_redone_for_real():
+    """2026-12-20 22:25: the speculative copy hit a dead pooled API connection
+    and the used speculation's error went straight to "nešto mi se
+    zaglavilo". A copy that fails before a word was heard is now thrown away
+    and the real agent answers the same turn."""
+    from hotline_call.haikuagent import HaikuUnavailable
+
+    real, committed, spoken = [], [], []
+
+    def ask_fork():
+        def failing(heard):
+            raise HaikuUnavailable("API unreachable: Remote end closed connection without response")
+            yield
+        return failing, lambda: committed.append(True)
+
+    def ask_stream(heard):
+        real.append(heard)
+        yield from _token_stream("Evo odgovora.")(heard)
+
+    handler, phone, reply = dial(ask_stream=ask_stream, speak_stream=_voice_stream(spoken),
+                                 ask_fork=ask_fork)
+    phone.say_after(0.05, quiet(1.4))
+    phone.say_after(1.7, np.concatenate([speech(1.0), quiet(1.6)]))
+    thread = run(handler, phone, reply)
+    thread.join(timeout=20)
+    phone.stop()
+    assert real == ["da samo napred"], real
+    assert committed == []
+    assert spoken[-1] == "Evo odgovora.", spoken
+    assert not any("zaglavilo" in s for s in spoken), spoken
+
+
+def test_when_the_real_answer_also_fails_it_apologises_once_and_does_not_loop():
+    from hotline_call.haikuagent import HaikuUnavailable
+
+    real, spoken = [], []
+
+    def failing(heard):
+        raise HaikuUnavailable("API unreachable: down")
+        yield
+
+    def ask_fork():
+        return failing, lambda: None
+
+    def ask_stream(heard):
+        real.append(heard)
+        yield from failing(heard)
+
+    said = []
+
+    def speak_stream(deltas):
+        text = "".join(d for d in deltas if d)
+        said.append(text)
+        yield from _voice_stream(spoken)(iter([text]))
+
+    handler, phone, reply = dial(ask_stream=ask_stream, speak_stream=speak_stream,
+                                 ask_fork=ask_fork)
+    phone.say_after(0.05, quiet(1.4))
+    phone.say_after(1.7, np.concatenate([speech(1.0), quiet(1.6)]))
+    thread = run(handler, phone, reply)
+    thread.join(timeout=20)
+    phone.stop()
+    assert real == ["da samo napred"], real          # retried for real exactly once
+    assert sum("zaglavilo" in s for s in spoken) == 1, spoken

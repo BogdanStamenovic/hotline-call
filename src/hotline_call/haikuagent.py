@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import pathlib
+import ssl
 import threading
 import time
 from collections.abc import Iterator
@@ -162,54 +163,88 @@ def _lines(response):
         yield line
 
 
-class _Pool:
-    """Idle HTTPS connections to the API, reused across turns.
+# api.anthropic.com closes an idle keep-alive connection somewhere between 5
+# and 15 s (measured 2026-12-20: 5 s idle ok, 15 s and longer
+# RemoteDisconnected). A pooled connection older than this is closed untried.
+MAX_IDLE = 4.0
 
-    urllib opens a new TCP + TLS connection per request; on this box that is
-    ~0.1-0.2 s before the first byte of every turn. A pool rather than one
-    connection because a dropped speculation can still be mid-stream while the
-    real turn starts, and one HTTP/1.1 connection carries one request at a time.
+
+class _Pool:
+    """Idle HTTPS connections to the API, reused between back-to-back requests.
+
+    Reuse saves the TCP + TLS handshake, which measured 15-27 ms from this box
+    on 2026-12-20 (it was ~0.1-0.2 s when the pool was written). That is worth
+    having between a lookup and the request that follows it, or a speculation
+    and the real turn, and worth nothing across his 20 s sentences: the server
+    has hung up by then. A pool rather than one connection because a dropped
+    speculation can still be mid-stream while the real turn starts, and one
+    HTTP/1.1 connection carries one request at a time.
+
+    The pool is process-wide, so it outlives calls. Before 2026-12-20 it kept
+    connections with no age limit: the next call, hours later, found up to
+    three dead ones, its one retry popped a second dead one, and every call
+    answered his first turn with "Izvini, nešto mi se zaglavilo". Hence the
+    idle stamp, MAX_IDLE, and a retry that is always a fresh connection.
     """
 
     def __init__(self, host: str = "api.anthropic.com", keep: int = 3) -> None:
         self.host = host
         self.keep = keep
-        self.idle: list[http.client.HTTPSConnection] = []
+        # (connection, monotonic time it went idle); newest last
+        self.idle: list[tuple[http.client.HTTPSConnection, float]] = []
         self.lock = threading.Lock()
+        self.tls = ssl.create_default_context()
 
     def _new(self) -> http.client.HTTPSConnection:
-        return http.client.HTTPSConnection(self.host, timeout=TIMEOUT)
+        return http.client.HTTPSConnection(self.host, timeout=TIMEOUT, context=self.tls)
 
-    def warm(self) -> None:
-        try:
-            conn = self._new()
-            conn.connect()
-            self.give_back(conn, reuse=True)
-        except OSError as exc:
-            log.info("could not pre-open the API connection (%s); the first turn will", exc)
+    def _prune(self, now: float) -> None:
+        """Close every pooled connection idle past MAX_IDLE. Holds the lock."""
+        live = []
+        for conn, since in self.idle:
+            if now - since <= MAX_IDLE:
+                live.append((conn, since))
+            else:
+                conn.close()
+        self.idle = live
+
+    def _pop_live(self) -> http.client.HTTPSConnection | None:
+        with self.lock:
+            self._prune(time.monotonic())
+            return self.idle.pop()[0] if self.idle else None
+
+    def _send(self, conn, body: bytes, headers: dict):
+        conn.request("POST", "/v1/messages", body=body, headers=headers)
+        return conn, conn.getresponse()
 
     def post(self, body: bytes, headers: dict):
-        for attempt in range(2):
-            with self.lock:
-                conn = self.idle.pop() if self.idle else None
-            fresh = conn is None
-            conn = conn or self._new()
+        conn = self._pop_live()
+        if conn is not None:
             try:
-                conn.request("POST", "/v1/messages", body=body, headers=headers)
-                return conn, conn.getresponse()
+                return self._send(conn, body, headers)
             except (OSError, http.client.HTTPException) as exc:
                 conn.close()
-                # A pooled connection the server already closed fails here;
-                # one retry on a fresh connection, never two.
-                if fresh or attempt:
-                    raise HaikuUnavailable(f"API unreachable: {exc}") from exc
-        raise AssertionError("unreachable")
+                log.info("pooled API connection was dead (%s); retrying on a fresh one", exc)
+        # Fresh, never another pooled one: that is what failed on 2026-12-20.
+        # This resends the POST. Harmless for a connection the server had
+        # already closed (it never saw the request); a drop after the server
+        # took it would run and bill the turn twice, at most a cent.
+        conn = self._new()
+        try:
+            return self._send(conn, body, headers)
+        except (OSError, http.client.HTTPException) as exc:
+            conn.close()
+            raise HaikuUnavailable(f"API unreachable: {exc}") from exc
 
     def give_back(self, conn, *, reuse: bool) -> None:
         if reuse:
             with self.lock:
+                now = time.monotonic()
+                # Prune first: dead connections must not make a live one look
+                # like overflow.
+                self._prune(now)
                 if len(self.idle) < self.keep:
-                    self.idle.append(conn)
+                    self.idle.append((conn, now))
                     return
         conn.close()
 
@@ -255,10 +290,12 @@ class HaikuAgent:
         self.failed = "" if self.key else f"no API key (ANTHROPIC_API_KEY or {KEY_FILE})"
 
     def start(self) -> None:
-        """Nothing to seed, but open a connection to the API now, while the
-        phone rings, so the first turn does not pay for TLS."""
-        if self.key and self.keepalive:
-            threading.Thread(target=_POOL.warm, daemon=True, name="api-warm").start()
+        """Nothing to do; kept so it can stand in for `CallAgent`.
+
+        It used to open an API connection while the phone rang. The server
+        closes that within 5-15 s idle, he greets and talks for 20 s+, so the
+        connection was always dead by the first turn, and saved ~20 ms when
+        it was not (2026-12-20)."""
 
     def fork(self) -> "HaikuAgent":
         """A copy to answer speculatively with. Its history is its own until

@@ -680,11 +680,18 @@ class AnsweredCall:
                     continue
             if kind == "done":
                 break
-            if kind == "err" and commit is not None and "SpeculationAborted" in str(item):
-                # The speculative copy wanted to act (message or connect an
-                # agent). Throw it away and answer the turn for real: the real
-                # agent may act, because he has finished speaking.
-                log.info("speculation aborted at a side-effect tool; answering for real")
+            aborted = kind == "err" and "SpeculationAborted" in str(item)
+            if kind == "err" and commit is not None and (aborted or not spoken):
+                # Throw the speculative copy away and answer the turn for real,
+                # once. Aborted: it wanted to act (message or connect an agent),
+                # which the real agent may, because he has finished speaking.
+                # Failed before a word was heard: a speculation must never do
+                # worse than not speculating; on 2026-12-20 a dead pooled
+                # connection went straight to "nešto mi se zaglavilo".
+                if aborted:
+                    log.info("speculation aborted at a side-effect tool; answering for real")
+                else:
+                    log.info("speculation failed (%s); answering for real", item)
                 stop.set()
                 commit = None
                 self.speculation["dropped"] += 1

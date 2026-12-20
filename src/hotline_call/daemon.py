@@ -634,7 +634,7 @@ class Service:
                         ask_stream, link.on_media = connect_first(
                             bridge, connect_to, ask_stream, getattr(link, "asked", ""),
                             lambda text: append("error", text))
-                haiku.start()   # opens the API connection while the phone rings
+                haiku.start()
                 if feat["streaming"]:
                     speak_stream = voice_stream
                     if feat["speculation"]:

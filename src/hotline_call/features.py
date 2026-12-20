@@ -41,7 +41,7 @@ FEATURES = (
     Feature("thinking", False, (), "let Haiku think before answering (on doubles the tokens)"),
     Feature("tools", True, (), "read-only lookups: read_file / grep / glob / git_log"),
     Feature("context_rules", True, (), "today's date + 'don't guess, don't volunteer stale context' rules"),
-    Feature("keepalive", True, (), "keep the API connection open between turns, warmed while ringing"),
+    Feature("keepalive", True, (), "reuse an API connection between back-to-back requests (closed after 4 s idle)"),
     Feature("speculation", True, (), "start answering at the first 150 ms pause"),
     Feature("streamed_greeting", True, (), "greeting and apologies through the streamed voice"),
     Feature("bridge", True, (), "'spoji me sa <agent>' puts a live agent on the call"),
