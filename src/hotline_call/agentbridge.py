@@ -46,7 +46,7 @@ Haiku tool, because that is where names have to be understood.
   Haiku tell him three times that hotline-80 and manager-6 could not be
   messaged, and it never tried the tool.
 - Leaving the agent ("odveži me", "prekini vezu") is matched here, not by
-  Haiku, because in direct mode Haiku is not listening. See `RELEASE`.
+  Haiku, because in direct mode Haiku is not listening. See `wants_out`.
 - Every message carries provenance: `kind=voice` (Whisper's words, spoken by
   him on a phone call) plus, when `HOTLINE_IOS_BRIDGE_WARRANT` names one, his
   Discord message asking for this feature as a verified warrant. The agent's own
@@ -77,6 +77,7 @@ connecting (`holding`), so cvoiced's 60 s idle timeout never fires.
 from __future__ import annotations
 
 import asyncio
+import difflib
 import logging
 import os
 import queue
@@ -153,6 +154,35 @@ in Cyrillic about one turn in four. Deliberately not a farewell: "ćao"/"prijatn
 end the CALL, which the conversation already handles, and that releases the
 agent too. A false positive costs him one "poveži me ponovo"; a miss leaves him
 stuck talking to the agent, which is what happened on 2026-11-04."""
+
+LEAVING = ("odvezime", "odvezimo", "odvezemo", "prekinivezu", "raskinivezu")
+"""The leaving phrases as Whisper runs them together, without diacritics or
+spaces. On 2026-12-25 it wrote "Odvežemo.", "Odvežimo." and "Preki nevezu.";
+`RELEASE` caught none of them and he had to hang up."""
+
+LEAVING_RATIO = 0.9
+"""Measured 2026-12-25: "preki nevezu" and "prekine vezu" score 0.91, "oveži
+me" 0.93. "poveži me", which means the opposite, scores 0.88, so do not lower
+this."""
+
+_UNACCENT = str.maketrans("žčćš", "zccs")
+
+
+def wants_out(said: str) -> bool:
+    """Is he leaving the agent? `RELEASE` anywhere in the turn, or a clause of
+    at most three words that nearly spells a leaving phrase."""
+    text = latin(said).lower()
+    if RELEASE.search(text):
+        return True
+    for clause in re.split(r"[.,!?;:…]+", text):
+        words = clause.split()
+        if not 1 <= len(words) <= 3:
+            continue
+        joined = "".join(words).translate(_UNACCENT)
+        if any(difflib.SequenceMatcher(None, joined, phrase, autojunk=False).ratio()
+               >= LEAVING_RATIO for phrase in LEAVING):
+            return True
+    return False
 
 MAX_SPOKEN = 700
 
@@ -734,7 +764,7 @@ class AgentBridge:
         agent in the configured mode. Leaving the agent is recognised here in
         both modes, so it does not depend on Haiku noticing."""
         def ask_stream(said: str) -> Iterator[str | None]:
-            if self.connected and RELEASE.search(latin(said)):
+            if self.connected and wants_out(said):
                 name = self.agent.name if self.agent else ""
                 self.release("he asked to leave the agent and stay on the call")
                 return haiku.reply_stream(

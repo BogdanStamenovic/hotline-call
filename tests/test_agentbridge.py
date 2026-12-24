@@ -382,6 +382,8 @@ def test_message_agent_queues_without_interrupting_even_a_denied_agent():
     "odveži me", "Odvezi me molim te", "odjavi me", "Одјави ме.",
     "dobro, prekini vezu sa njim", "otkači ga", "vrati me na haiku",
     "završio sam sa njim", "ok disconnect", "log me out",
+    # Whisper, live call 2026-12-25 00:10: all three were missed
+    "Добро. Odvežemo.", "Odvežimo.", "Preki nevezu.",
 ])
 def test_leaving_the_agent_is_recognised(said):
     b, hot = bridge()
@@ -400,6 +402,7 @@ def test_leaving_the_agent_is_recognised(said):
 @pytest.mark.parametrize("said", [
     "odvezi auto do garaže", "javi mi kad završiš", "vrati vrednost iz funkcije",
     "proveri log fajl", "izađi iz foldera",
+    "poveži me", "Povežimo.", "odvedi me", "prekini petlju", "proveri vezu",
 ])
 def test_ordinary_speech_does_not_release_the_agent(said):
     b, _ = bridge()
