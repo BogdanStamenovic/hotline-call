@@ -1,0 +1,104 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hotline-call"
+version = "0.1.0"
+description = "Phone calls between Claude Code sessions and people: the SIP ring, the voice on the line, and hotline-call"
+readme = "README.md"
+# Matches hotline's floor for the same reasons -- this process imports hotline's
+# audio stack in-process, so it has to live in the same interpreter it does.
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "Bogdan Stamenovic" }]
+dependencies = []
+
+[project.optional-dependencies]
+# The ring transports. Each is optional so that a box only needs the deps for
+# the outcome it is actually running -- see docs/ARCHITECTURE.md.
+# The doorbell he chose. A user account, not a bot: MTProto's phone.requestCall
+# is user-only, so a bot token cannot place a call.
+telegram = ["telethon>=1.44"]
+# Carrying audio on an answered call. numpy and faster-whisper are what the
+# media stack and the transcriber need; soxr is not optional in practice --
+# `pcm.resample` falls back to linear interpolation without it, which downsamples
+# 24 kHz speech to 8 kHz with no anti-aliasing and folds the noise straight into
+# the band Whisper listens to. The TTS is cvoiced over HTTP and needs nothing.
+# websockets: cvoiced's /speak/ws, for the streamed (`--engine haiku`) voice.
+# cryptography: SRTP (AES-CM + HMAC-SHA1) on every call that negotiates it.
+voice = [
+  "numpy>=2",
+  "soxr>=0.5",
+  "faster-whisper>=1.1",
+  "websockets>=12",
+  "cryptography>=42",
+]
+# What hotline itself needs to be imported, read over PYTHONPATH from its source
+# tree: its package __init__ pulls in phoneauth, which imports nacl, and
+# hotline's own pyproject does not declare it. Without this the daemon dies on
+# its first `from hotline.config import load_env` (found by the first ownbox
+# install, 2026-10-31).
+hotline = ["pynacl>=1.5"]
+dev = [
+  "pytest>=8.0,<10",
+  "pytest-asyncio>=0.23,<2",
+  "ruff>=0.6,<1",
+  "mypy>=1.11,<3",
+]
+
+[project.scripts]
+hotline-call = "hotline_call.call_cli:main"
+hotline-calld = "hotline_call.daemon:main"
+hotline-call-fallback = "hotline_call.fallback:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hotline_call"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+
+# The measurement scripts are held to a different bar than the daemon, on
+# purpose. `dict(...)` reads better than a literal when the thing being built is
+# a row of results, `open()` without a context manager is fine for a script that
+# exits straight after, and a bare `except Exception` around a model load IS the
+# behaviour wanted: one model that will not fit in VRAM must not end the sweep.
+[tool.ruff.lint.per-file-ignores]
+"bench/*.py" = ["BLE001", "C408", "SIM115", "I001"]
+
+[tool.mypy]
+python_version = "3.12"
+warn_unused_ignores = true
+warn_redundant_casts = true
+# hotline is imported over PYTHONPATH rather than installed here, and type
+# checking someone else's package is not this package's job. Everything crossing
+# that boundary is narrowed immediately -- a reply's .text, an Agent's fields --
+# so there is nothing to check across it. Same shape as hotline's own overrides
+# for faster-whisper and piper.
+[[tool.mypy.overrides]]
+module = ["hotline.*"]
+ignore_missing_imports = true
+
+# faster-whisper ships no type information; `Ears.transcribe` narrows every
+# segment to its stripped `.text` on the line after the call. Same override
+# hotline carries for the same package.
+[[tool.mypy.overrides]]
+module = ["faster_whisper"]
+ignore_missing_imports = true
+
+# soxr ships no type information. `pcm.resample` narrows its result to a float32
+# ndarray on the line after the call, which is the whole of the surface.
+[[tool.mypy.overrides]]
+module = ["soxr"]
+ignore_missing_imports = true
+
+# telethon ships no type information. Everything it returns is immediately
+# narrowed to a call id or an exception here, so there is nothing to check
+# across the boundary -- same reasoning as hotline's overrides for faster-whisper.
+[[tool.mypy.overrides]]
+module = ["telethon.*"]
+ignore_missing_imports = true
